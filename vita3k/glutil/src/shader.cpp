@@ -22,9 +22,11 @@
 
 #include <util/log.h>
 
+#include <cstdio>
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <string>
 #include <vector>
 
 /**
@@ -40,10 +42,24 @@ UniqueGLObject gl::load_shaders(const fs::path &vertex_file_path, const fs::path
     GLuint vs = glCreateShader(GL_VERTEX_SHADER);
     GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
 
+    std::string gl_version;
 #ifdef __ANDROID__
-    const std::string gl_version = "#version 300 es\nprecision highp float;\n";
+    gl_version = "#version 300 es\nprecision highp float;\n";
 #else
-    const std::string gl_version = "#version 410 core\n";
+    const auto *glsl_version_string = glGetString(GL_SHADING_LANGUAGE_VERSION);
+    int glsl_major = 0;
+    int glsl_minor = 0;
+
+    if (glsl_version_string == nullptr
+        || std::sscanf(reinterpret_cast<const char *>(glsl_version_string),
+               "%d.%d", &glsl_major, &glsl_minor) != 2
+        || glsl_major <= 0 || glsl_minor < 0) {
+        LOG_ERROR("Couldn't determine GLSL version from active OpenGL context");
+        return {};
+    }
+
+    const int glsl_version = glsl_major * 100 + glsl_minor;
+    gl_version = "#version " + std::to_string(glsl_version) + " core\n";
 #endif
 
     // Read the vertex/fragment shader code from files

@@ -186,22 +186,26 @@ bool GameWindow::create_gl_context() {
     fmt.setOption(QSurfaceFormat::DebugContext);
 #endif
 
-    // Try GL versions 4.6 -> 4.5 -> 4.4
-    constexpr int accept_minor_versions[] = { 6, 5, 4 };
+    // Try modern OpenGL first, then the HD 3000-compatible GL 3.3 path.
+    constexpr int accept_versions[][2] = {
+        { 4, 6 }, { 4, 5 }, { 4, 4 }, { 3, 3 }
+    };
     bool created = false;
-    for (int minor : accept_minor_versions) {
-        fmt.setMajorVersion(4);
+    for (const auto &version : accept_versions) {
+        const int major = version[0];
+        const int minor = version[1];
+        fmt.setMajorVersion(major);
         fmt.setMinorVersion(minor);
         m_gl_context->setFormat(fmt);
         if (m_gl_context->create()) {
             created = true;
-            LOG_INFO("Created OpenGL {}.{} context", 4, minor);
+            LOG_INFO("Created OpenGL {}.{} context", major, minor);
             break;
         }
     }
 
     if (!created) {
-        LOG_ERROR("Failed to create OpenGL context (need at least ver 4.4)");
+        LOG_ERROR("Failed to create OpenGL context (need at least ver 3.3)");
         delete m_gl_context;
         m_gl_context = nullptr;
         return false;

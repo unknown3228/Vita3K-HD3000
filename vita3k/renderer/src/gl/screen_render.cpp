@@ -18,6 +18,7 @@
 #include <glutil/shader.h>
 #include <renderer/AreaTex.h>
 #include <renderer/SearchTex.h>
+#include <renderer/gl/functions.h>
 #include <renderer/gl/screen_render.h>
 #include <util/log.h>
 
@@ -126,7 +127,7 @@ bool ScreenRenderer::init(const fs::path &static_assets, bool support_srgb_decod
     setup_vertex_attributes(*m_render_shader_nofilter);
 
     glClearColor(32.0f / 255.0f, 178.0f / 255.0f, 170.0f / 255.0f, 1.0f);
-    glClearDepthf(1.0f);
+    clear_depth(1.0f);
 
     return true;
 }
@@ -480,7 +481,7 @@ void ScreenRenderer::render(const SceFVector2 &viewport_pos, const SceFVector2 &
 
     // Clear the whole default framebuffer (covers the letterbox area as well).
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClearDepthf(1.0f);
+    clear_depth(1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     // should not be needed, but just in case
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);

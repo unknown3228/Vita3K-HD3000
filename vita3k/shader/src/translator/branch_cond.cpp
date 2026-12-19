@@ -548,6 +548,31 @@ bool USSETranslatorVisitor::br(
     uint32_t br_off) {
     assert(false && "Unreachable");
 
-    LOG_ERROR("Branch instruction should not be recompiled here!");
+    const uint32_t high = static_cast<uint32_t>(m_instr >> 32);
+    const bool analyzer_br_match =
+        (((high & ~0x07FFFFFFU) >> 27) == 0b11111) &&
+        (((high & ~0xFFCFFFFFU) >> 20) == 0) &&
+        !(high & 0x00400000U) &&
+        ((((high & ~0xFFFFFE3FU) >> 6) == 0) ||
+         (((high & ~0xFFFFFE3FU) >> 6) == 1));
+
+    LOG_ERROR(
+        "BR dispatch diagnostic: pc={} phase={} count={} instr=0x{:016X} "
+        "analyzer_br_match={} pred={} syncend={} exception={} pwait={} "
+        "sync_ext={} nosched={} br_monitor={} save_link={} br_type={} "
+        "any_inst={} all_inst={} br_off={}",
+        m_recompiler.cur_pc,
+        m_second_program ? "secondary" : "primary",
+        m_recompiler.count,
+        m_instr,
+        analyzer_br_match,
+        static_cast<uint32_t>(pred),
+        static_cast<uint32_t>(syncend),
+        exception, pwait,
+        static_cast<uint32_t>(sync_ext),
+        nosched, br_monitor, save_link,
+        static_cast<uint32_t>(br_type),
+        any_inst, all_inst, br_off);
+
     return true;
 }

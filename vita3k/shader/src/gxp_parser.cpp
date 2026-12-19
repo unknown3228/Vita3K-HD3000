@@ -187,6 +187,9 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
             break;
         }
         case SCE_GXM_PARAMETER_CATEGORY_UNIFORM_BUFFER: {
+            const auto *container =
+                gxp::get_container_by_index(program, parameter.container_index);
+
             if (!uniform_buffers.contains(parameter.resource_index)) {
                 UniformBuffer buffer;
                 buffer.index = parameter.resource_index;
@@ -198,6 +201,12 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
             } else {
                 auto &buffer = uniform_buffers.at(parameter.resource_index);
                 buffer.size = std::max((parameter.array_size + 3) / 4, buffer.size);
+            }
+
+            if (container) {
+                auto &buffer = uniform_buffers.at(parameter.resource_index);
+                buffer.reg_block_size = container->size_in_f32;
+                buffer.reg_start_offset = container->base_sa_offset;
             }
             break;
         }

@@ -1806,6 +1806,44 @@ EXPORT(int, sceGxmBeginSceneEx, SceGxmContext *immediateContext, uint32_t flags,
         return RET_ERROR(SCE_GXM_ERROR_WITHIN_SCENE);
     }
 
+    // Read-only diagnostic: inspect BeginSceneEx depth/stencil load/store surfaces.
+    static std::uint32_t ds_begin_scene_ex_probe_count = 0;
+    if (ds_begin_scene_ex_probe_count < 128) {
+        const std::uint32_t probe_id = ++ds_begin_scene_ex_probe_count;
+
+        const auto log_surface = [probe_id](
+            const char *label,
+            const SceGxmDepthStencilSurface *surface
+        ) {
+            if (!surface) {
+                LOG_WARN("GXM DS BEGINSCENEEX #{} {}: null", probe_id, label);
+                return;
+            }
+
+            LOG_WARN(
+                "GXM DS BEGINSCENEEX #{} {}: depth=0x{:X} stencil=0x{:X} "
+                "stride={} type=0x{:X} format=0x{:X} "
+                "force_load={} force_store={} background_depth={:.6f} "
+                "background_stencil={} mask={} disabled={}",
+                probe_id, label,
+                static_cast<std::uint64_t>(surface->depth_data.address()),
+                static_cast<std::uint64_t>(surface->stencil_data.address()),
+                surface->get_stride(),
+                static_cast<std::uint32_t>(surface->get_type()),
+                static_cast<std::uint32_t>(surface->get_format()),
+                static_cast<int>(surface->force_load),
+                static_cast<int>(surface->force_store),
+                surface->background_depth,
+                static_cast<std::uint32_t>(surface->stencil),
+                static_cast<int>(surface->mask),
+                static_cast<int>(surface->disabled())
+            );
+        };
+
+        log_surface("load", loadDepthStencilSurface);
+        log_surface("store", storeDepthStencilSurface);
+    }
+
     STUBBED("Using sceGxmBeginScene");
     return CALL_EXPORT(sceGxmBeginScene, immediateContext, flags, renderTarget, validRegion, vertexSyncObject, fragmentSyncObject, colorSurface, loadDepthStencilSurface);
 }
@@ -4827,6 +4865,134 @@ EXPORT(int, sceGxmShaderPatcherCreateVertexProgram, SceGxmShaderPatcher *shaderP
     if (!renderer::create(vp->renderer_data, *emuenv.renderer, *programId->program.get(mem), emuenv.renderer->gxp_ptr_map, vp->attributes)) {
         return RET_ERROR(SCE_GXM_ERROR_DRIVER);
     }
+
+
+    // Diagnostic probe for The Walking Dead: Season Two vertex attributes.
+    // This block logs metadata only; it does not modify GL state or draw data.
+    if (vp->renderer_data
+        && hex_string(vp->renderer_data->hash)
+            == "fd545d915c80d5def07208e4788da0054de429080f5b4f338b507c4aa696cd11") {
+        const SceGxmProgram &gxp_program = *programId->program.get(mem);
+        const SceGxmProgramParameter *parameters = gxp_program.program_parameters();
+
+        LOG_WARN(
+            "VERTEX_ATTR_PROBE BEGIN hash={} attributes={} streams={}",
+            hex_string(vp->renderer_data->hash),
+            vp->attributes.size(),
+            vp->streams.size());
+
+        for (size_t i = 0; i < vp->attributes.size(); ++i) {
+            const SceGxmVertexAttribute &attribute = vp->attributes[i];
+
+            const bool stream_valid = attribute.streamIndex < vp->streams.size();
+            const int stream_stride = stream_valid
+                ? static_cast<int>(vp->streams[attribute.streamIndex].stride)
+                : -1;
+            const int index_source = stream_valid
+                ? static_cast<int>(vp->streams[attribute.streamIndex].indexSource)
+                : -1;
+
+            const SceGxmProgramParameter *parameter = nullptr;
+            if (parameters) {
+                for (size_t p = 0; p < gxp_program.parameter_count; ++p) {
+                    if (parameters[p].category == SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE
+                        && parameters[p].resource_index == attribute.regIndex) {
+                        parameter = &parameters[p];
+                        break;
+                    }
+                }
+            }
+
+            const auto info_it =
+                vp->renderer_data->attribute_infos.find(attribute.regIndex);
+            const bool info_valid =
+                info_it != vp->renderer_data->attribute_infos.end();
+
+            int info_location = -1;
+            int info_type = -1;
+            int info_components = -1;
+            bool info_regformat = false;
+            bool info_integer = false;
+            bool info_signed = false;
+            bool upload_integral = false;
+
+            if (info_valid) {
+                const auto &info = info_it->second;
+                info_location = info.location;
+                info_type = static_cast<int>(info.gxm_type);
+                info_components = info.component_count;
+                info_regformat = info.regformat;
+                info_integer = info.is_integer;
+                info_signed = info.is_signed;
+
+                if (info.regformat) {
+                    upload_integral = true;
+                } else {
+                    switch (info.gxm_type) {
+                    case SCE_GXM_PARAMETER_TYPE_U8:
+                    case SCE_GXM_PARAMETER_TYPE_S8:
+                    case SCE_GXM_PARAMETER_TYPE_U16:
+                    case SCE_GXM_PARAMETER_TYPE_S16:
+                    case SCE_GXM_PARAMETER_TYPE_U32:
+                    case SCE_GXM_PARAMETER_TYPE_S32:
+                        upload_integral = true;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+
+            const bool uses_ipointer =
+                upload_integral
+                || attribute.format == SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED;
+
+            const char *gl_call = !info_valid
+                ? "SKIP_NO_INFO"
+                : (uses_ipointer
+                    ? "glVertexAttribIPointer"
+                    : "glVertexAttribPointer");
+
+            const char *parameter_name =
+                parameter ? parameter->name() : "<not-found>";
+
+            const int parameter_type =
+                parameter ? static_cast<int>(parameter->type) : -1;
+            const int parameter_components =
+                parameter ? static_cast<int>(parameter->component_count) : -1;
+            const int parameter_semantic =
+                parameter ? static_cast<int>(parameter->semantic) : -1;
+
+            LOG_WARN(
+                "VERTEX_ATTR_PROBE attr={} name={} reg={} format={} "
+                "components={} offset={} stream={} stride={} indexSource={} "
+                "paramType={} paramComponents={} semantic={} "
+                "location={} infoType={} infoComponents={} regformat={} "
+                "isInteger={} isSigned={} glCall={}",
+                i,
+                parameter_name,
+                attribute.regIndex,
+                static_cast<unsigned int>(attribute.format),
+                attribute.componentCount,
+                attribute.offset,
+                attribute.streamIndex,
+                stream_stride,
+                index_source,
+                parameter_type,
+                parameter_components,
+                parameter_semantic,
+                info_location,
+                info_type,
+                info_components,
+                info_regformat,
+                info_integer,
+                info_signed,
+                gl_call);
+        }
+
+        LOG_WARN("VERTEX_ATTR_PROBE END");
+    }
+
 
     shaderPatcher->vertex_program_cache.emplace(key, *vertexProgram);
 

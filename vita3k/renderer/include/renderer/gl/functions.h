@@ -18,6 +18,7 @@
 #pragma once
 
 #include <config/state.h>
+#include <glutil/gl.h>
 #include <glutil/object.h>
 #include <gxm/types.h>
 
@@ -30,6 +31,17 @@ struct MemState;
 struct FeatureState;
 
 namespace renderer::gl {
+
+// Use the desktop OpenGL 1.0 entry point where glClearDepthf is unavailable.
+// Android continues to use the OpenGL ES entry point.
+inline void clear_depth(GLfloat depth) {
+#ifdef __ANDROID__
+    glClearDepthf(depth);
+#else
+    glClearDepth(static_cast<GLdouble>(depth));
+#endif
+}
+
 
 // Compile program.
 SharedGLObject compile_program(GLState &renderer, GLContext &context, const GxmRecordState &state, const FeatureState &features, const MemState &mem, bool shader_cache, bool spirv, bool maskupdate);

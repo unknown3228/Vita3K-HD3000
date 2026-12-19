@@ -32,9 +32,16 @@ using SpirvCode = std::vector<uint32_t>;
 using SpirvVarRegBank = spv::Id;
 
 struct SpirvUniformBufferInfo {
-    std::uint32_t base;
-    std::uint32_t size;
-    std::uint32_t index_in_container;
+    // Logical address in the concatenated guest uniform-buffer address space.
+    std::uint32_t base = 0;
+    std::uint32_t size = 0;
+
+    // SSBO path: structure member index.
+    std::uint32_t index_in_container = 0;
+
+    // UBO path: physical page and byte offset within its vec4 array.
+    std::uint32_t page_index = 0;
+    std::uint32_t page_offset_bytes = 0;
 };
 
 struct SamplerInfo {
@@ -81,8 +88,11 @@ struct SpirvShaderParameters {
     // only used if memory mapping is not enabled
     std::map<std::uint32_t, SpirvUniformBufferInfo> buffers;
 
-    // when not using buffer device address, contains the storage buffer type
+    // SSBO path: one structure containing the guest uniform buffers.
     spv::Id buffer_container;
+
+    // UBO fallback: one block per page, each containing a vec4 array.
+    std::vector<spv::Id> buffer_containers;
 
     // ids for the given fields in the uniform block container
     int buffer_addresses_id;

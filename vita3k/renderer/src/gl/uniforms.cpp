@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <renderer/gl/types.h>
+#include <gxm/uniform_buffer_layout.h>
 #include <renderer/types.h>
 #include <util/log.h>
 
@@ -29,6 +30,100 @@ bool set_uniform_buffer(GLContext &context, const ShaderProgram *program, const 
     }
 
     const size_t data_size_upload = std::min<size_t>(size, program->uniform_buffer_sizes.at(block_num) * 4ull);
+
+    if (context.use_ubo_uniforms) {
+        const auto page_layout = gxm::make_uniform_buffer_page_layout(
+            program->uniform_buffer_sizes,
+            context.uniform_buffer_page_size,
+            context.uniform_buffer_max_pages
+        );
+
+        if (!page_layout.valid) {
+            LOG_ERROR(
+                "UBO upload layout failed: slot {}, size {} bytes",
+                page_layout.failed_slot,
+                page_layout.failed_size_bytes
+            );
+            return false;
+        }
+
+        auto &pages = vertex_shader
+            ? context.vertex_uniform_buffer_pages
+            : context.fragment_uniform_buffer_pages;
+        auto &page_count = vertex_shader
+            ? context.vertex_uniform_buffer_page_count
+            : context.fragment_uniform_buffer_page_count;
+        auto &ring_buffer = vertex_shader
+            ? context.vertex_uniform_stream_ring_buffer
+            : context.fragment_uniform_stream_ring_buffer;
+
+        const std::uint32_t binding_base = vertex_shader
+            ? gxm::UBO_VERTEX_PAGE_BINDING_BASE
+            : gxm::UBO_FRAGMENT_PAGE_BINDING_BASE;
+
+        if (page_layout.page_sizes.size() > pages.size()) {
+            LOG_ERROR("UBO layout exceeds GLContext page storage capacity");
+            return false;
+        }
+
+        if (page_count == 0) {
+            // Allocate all pages in one ring-buffer segment. Each page start
+            // remains 256-byte aligned, matching separate RingBuffer allocations.
+            std::array<std::size_t, gxm::UBO_MAX_PAGE_BINDINGS> page_offsets{};
+            std::size_t total_storage_size = 0;
+
+            for (std::size_t page = 0; page < page_layout.page_sizes.size(); ++page) {
+                page_offsets[page] = total_storage_size;
+                const std::size_t aligned_size =
+                    (static_cast<std::size_t>(page_layout.page_sizes[page]) + 255u)
+                    & ~std::size_t{255u};
+                total_storage_size += aligned_size;
+            }
+
+            const auto page_storage = ring_buffer.allocate(total_storage_size);
+            if (!page_storage.first) {
+                LOG_ERROR("Unable to allocate contiguous UBO page storage");
+                for (auto &allocated : pages)
+                    allocated = { nullptr, 0 };
+                page_count = 0;
+                return false;
+            }
+
+            for (std::size_t page = 0; page < page_layout.page_sizes.size(); ++page) {
+                pages[page] = {
+                    page_storage.first + page_offsets[page],
+                    page_storage.second + page_offsets[page]
+                };
+
+                glBindBufferRange(
+                    GL_UNIFORM_BUFFER,
+                    binding_base + static_cast<std::uint32_t>(page),
+                    ring_buffer.handle(),
+                    static_cast<GLintptr>(pages[page].second),
+                    static_cast<GLsizeiptr>(page_layout.page_sizes[page])
+                );
+            }
+
+            page_count = static_cast<std::uint32_t>(page_layout.page_sizes.size());
+        } else if (page_count != page_layout.page_sizes.size()) {
+            LOG_ERROR("UBO page count changed while the shader program is active");
+            return false;
+        }
+
+        const auto &entry = page_layout.entries.at(static_cast<std::size_t>(block_num));
+        if (entry.page_index >= page_count || !pages[entry.page_index].first) {
+            LOG_ERROR("Invalid UBO page mapping for guest slot {}", block_num);
+            return false;
+        }
+
+        std::memcpy(
+            pages[entry.page_index].first + entry.offset_bytes,
+            data,
+            data_size_upload
+        );
+        return true;
+    }
+
     const size_t offset_start_upload = offset * 4ull;
 
     if (vertex_shader) {

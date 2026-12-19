@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <glutil/gl.h>
+
 #include <renderer/gl/overlay_renderer.h>
 #include <renderer/gl/screen_render.h>
 #include <renderer/gl/surface_cache.h>
@@ -31,6 +33,8 @@
 #include <vector>
 
 namespace renderer::gl {
+
+using FramebufferFetchBarrierProc = void (*)();
 
 struct PendingReadback {
     GLuint pbo;
@@ -73,6 +77,7 @@ struct GLState : public renderer::State {
     OverlayRenderer overlay_renderer;
 
     bool context_is_current = false;
+    FramebufferFetchBarrierProc framebuffer_fetch_barrier = nullptr;
 
     std::deque<PendingReadback> pending_readbacks;
     std::vector<ReadbackBuffer> free_readback_buffers;

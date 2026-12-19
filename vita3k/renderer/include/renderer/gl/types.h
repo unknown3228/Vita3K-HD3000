@@ -17,6 +17,11 @@
 
 #pragma once
 
+#include <gxm/uniform_buffer_layout.h>
+
+#include <array>
+#include <utility>
+
 #include <glutil/object.h>
 #include <glutil/object_array.h>
 #include <renderer/types.h>
@@ -72,6 +77,10 @@ public:
 struct GLRenderTarget;
 
 struct GLContext : public renderer::Context {
+    bool use_ubo_uniforms = false;
+    std::uint32_t uniform_buffer_page_size = 0;
+    std::uint32_t uniform_buffer_max_pages = 0;
+
     GLObjectArray<1> vertex_array;
 
     RingBuffer vertex_stream_ring_buffer;
@@ -92,6 +101,13 @@ struct GLContext : public renderer::Context {
     std::pair<std::uint8_t *, std::size_t> vertex_uniform_buffer_storage_ptr{ nullptr, 0 };
     std::pair<std::uint8_t *, std::size_t> fragment_uniform_buffer_storage_ptr{ nullptr, 0 };
 
+    std::array<std::pair<std::uint8_t *, std::size_t>, gxm::UBO_MAX_PAGE_BINDINGS>
+        vertex_uniform_buffer_pages{};
+    std::array<std::pair<std::uint8_t *, std::size_t>, gxm::UBO_MAX_PAGE_BINDINGS>
+        fragment_uniform_buffer_pages{};
+    std::uint32_t vertex_uniform_buffer_page_count = 0;
+    std::uint32_t fragment_uniform_buffer_page_count = 0;
+
     shader::RenderVertUniformBlock previous_vert_info;
     shader::RenderFragUniformBlock previous_frag_info;
 
@@ -100,7 +116,11 @@ struct GLContext : public renderer::Context {
 
     std::vector<size_t> self_sampling_indices;
 
-    explicit GLContext();
+    explicit GLContext(
+        bool use_ubo_fallback,
+        std::uint32_t page_size,
+        std::uint32_t max_pages
+    );
     ~GLContext() override = default;
 };
 

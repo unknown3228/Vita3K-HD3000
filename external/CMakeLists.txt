@@ -398,6 +398,7 @@ if(NOT CURL_FOUND)
 	FetchContent_Declare(curl
 		GIT_REPOSITORY https://github.com/curl/curl.git
 		GIT_TAG        68720b4837284335b2d63cb358f8f6ce65f5bc55 # release 8.21.0
+		GIT_PROGRESS TRUE
 	)
 	FetchContent_MakeAvailable(curl)
 else()

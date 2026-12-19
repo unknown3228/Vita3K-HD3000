@@ -16,6 +16,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <array>
 #include <shader/spirv_recompiler.h>
 #include <shader/uniform_block.h>
 #include <shader/usse_disasm.h>
@@ -23,6 +24,7 @@
 #include <shader/usse_utilities.h>
 
 #include <gxm/functions.h>
+#include <gxm/uniform_buffer_layout.h>
 #include <gxm/types.h>
 #include <shader/gxp_parser.h>
 #include <shader/usse_translator_entry.h>
@@ -105,6 +107,7 @@ struct TranslationState {
     spv::Id color_attachment_id = spv::NoResult;
     spv::Id color_attachment_raw_id = spv::NoResult;
     spv::Id mask_id = spv::NoResult;
+    bool mask_uses_sampled_texture = false;
     spv::Id frag_coord_id = spv::NoResult;
     spv::Id render_info_id = spv::NoResult;
     std::vector<VarToReg> var_to_regs;
@@ -113,6 +116,7 @@ struct TranslationState {
     bool is_fragment = false;
     bool is_target_glsl = false;
     bool is_vulkan = false;
+    bool uniform_buffer_layout_valid = true;
     spv::ImageFormat image_storage_format = spv::ImageFormat::ImageFormatUnknown;
     const Hints *hints = nullptr;
 };
@@ -695,13 +699,26 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
         query_info.coord = coords[query_info.coord_index];
     }
 
-    if (features.use_mask_bit) {
-        const spv::Id mask = create_builtin_sampler(b, features, translation_state, "f_mask");
+    if (features.use_mask_bit &&
+        (translation_state.is_vulkan || !translation_state.is_maskupdate)) {
+        // Mask-update shaders only write the mask; they do not read it.
+        // Keep storage images on capable OpenGL drivers and on Vulkan.
+        // Only the OpenGL fallback uses a regular sampled texture.
+        const bool use_sampled_mask =
+            !translation_state.is_vulkan && !features.support_image_load_store;
+
+        const spv::Id mask = use_sampled_mask
+            ? create_param_sampler(b, "f_mask", spv::Dim2D)
+            : create_builtin_sampler(b, features, translation_state, "f_mask");
+
         translation_state.mask_id = mask;
+        translation_state.mask_uses_sampled_texture = use_sampled_mask;
 
         if (translation_state.is_vulkan) {
-            b.addDecoration(mask, spv::DecorationBinding, 1);
+            b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_IMAGE);
             b.addDecoration(mask, spv::DecorationDescriptorSet, 1);
+        } else if (use_sampled_mask) {
+            b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_SAMPLER);
         } else {
             b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_IMAGE);
         }
@@ -749,7 +766,8 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
             }
         };
 
-        if (features.direct_fragcolor && (translation_state.is_vulkan || translation_state.is_target_glsl)) {
+        if ((features.direct_fragcolor || features.should_use_noncoherent_framebuffer_fetch())
+            && (translation_state.is_vulkan || translation_state.is_target_glsl)) {
             // The GPU supports gl_LastFragData.
             // On Vulkan this is a subpass input, it is similar to gl_LastFragData (and should have the same speed on integrated GPUs)
             // This is not supported on OpenGL with SpirV
@@ -769,7 +787,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
             b.setPrecision(source, precision);
 
             translation_state.last_frag_data_id = last_frag_data;
-        } else if (features.support_shader_interlock || features.support_texture_barrier) {
+        } else if (features.is_programmable_blending_need_to_bind_color_attachment()) {
             // Create a global sampler, which is our color attachment
             spv::Id color_attachment = create_builtin_sampler(b, features, translation_state, "f_colorAttachment");
             b.addDecoration(color_attachment, spv::DecorationCoherent);
@@ -854,11 +872,41 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
 }
 
 // For uniform buffer resigned in registers
-static void copy_uniform_block_to_register(spv::Builder &builder, spv::Id sa_bank, spv::Id block, spv::Id ite, const int start, const int vec4_count) {
+static void copy_uniform_block_to_register(
+    spv::Builder &builder,
+    spv::Id sa_bank,
+    spv::Id block,
+    spv::Id ite,
+    const int start,
+    const int vec4_count,
+    const spv::StorageClass storage_class = spv::StorageClassStorageBuffer,
+    const int array_member_index = -1,
+    const std::uint32_t base_vec4_index = 0
+) {
     int start_in_vec4_granularity = start / 4;
 
     utils::make_for_loop(builder, ite, builder.makeIntConstant(0), builder.makeIntConstant(vec4_count), [&]() {
-        spv::Id to_copy = utils::create_access_chain(builder, spv::StorageClassStorageBuffer, block, { builder.createLoad(ite, spv::NoPrecision) });
+        spv::Id source_index = builder.createLoad(ite, spv::NoPrecision);
+        if (base_vec4_index != 0) {
+            source_index = builder.createBinOp(
+                spv::OpIAdd,
+                builder.getTypeId(source_index),
+                source_index,
+                builder.makeIntConstant(static_cast<int>(base_vec4_index))
+            );
+        }
+
+        std::vector<spv::Id> source_offsets;
+        if (array_member_index >= 0)
+            source_offsets.push_back(builder.makeIntConstant(array_member_index));
+        source_offsets.push_back(source_index);
+
+        spv::Id to_copy = utils::create_access_chain(
+            builder,
+            storage_class,
+            block,
+            source_offsets
+        );
         to_copy = builder.createLoad(to_copy, spv::NoPrecision);
         const spv::Id ite_loaded = builder.createLoad(ite, spv::NoPrecision);
         const spv::Id ite_type = builder.getTypeId(ite_loaded);
@@ -953,49 +1001,159 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
     int last_base = 0;
     int total_members = 0;
 
+    const bool use_ubo_uniforms =
+        !translation_state.is_vulkan && !features.support_shader_storage_buffer;
+
     if (!features.enable_memory_mapping && !buffer_sizes.empty()) {
-        std::vector<spv::Id> buffer_container_member_types;
-        const bool is_vert = (program_type == SceGxmProgramType::Vertex);
+        if (use_ubo_uniforms) {
+            std::array<std::uint32_t, gxm::UNIFORM_BUFFER_SLOT_COUNT> slot_sizes{};
 
-        for (auto &[buffer_index, buffer_size] : buffer_sizes) {
-            SpirvUniformBufferInfo buffer_info;
-            buffer_info.base = last_base;
-            buffer_info.size = buffer_size * 16;
-            buffer_info.index_in_container = total_members++;
+            // buffer_sizes stores vec4 counts; the shared layout helper accepts
+            // 32-bit word counts, so convert each size back to words.
+            for (const auto &[index, buffer_size] : buffer_sizes) {
+                if (index < 0 || static_cast<std::size_t>(index) >= slot_sizes.size()) {
+                    translation_state.uniform_buffer_layout_valid = false;
+                    LOG_ERROR("UBO fallback: invalid uniform buffer slot {}", index);
+                    return spv_params;
+                }
+                slot_sizes[static_cast<std::size_t>(index)] = buffer_size * 4u;
+            }
 
-            buffer_bases.emplace(buffer_index, last_base);
-            spv_params.buffers.emplace(buffer_index, buffer_info);
+            const auto page_layout = gxm::make_uniform_buffer_page_layout(
+                slot_sizes,
+                features.uniform_buffer_page_size,
+                features.uniform_buffer_max_pages
+            );
 
-            last_base += buffer_size * 16;
+            if (!page_layout.valid) {
+                translation_state.uniform_buffer_layout_valid = false;
+                LOG_ERROR(
+                    "UBO fallback cannot fit guest uniform buffer slot {} ({} bytes; page limit {} bytes, {} pages)",
+                    page_layout.failed_slot,
+                    page_layout.failed_size_bytes,
+                    features.uniform_buffer_page_size,
+                    features.uniform_buffer_max_pages
+                );
+                return spv_params;
+            }
 
-            spv::Id buffer_type_arr = b.makeArrayType(f32_v4_type, b.makeIntConstant(buffer_size), 16);
-            b.addDecoration(buffer_type_arr, spv::DecorationArrayStride, 16);
+            const bool is_vert = (program_type == SceGxmProgramType::Vertex);
 
-            buffer_container_member_types.push_back(buffer_type_arr);
-        }
+            // Preserve the original logical address space while recording
+            // each guest buffer's physical page and local vec4 offset.
+            for (const auto &[buffer_index, buffer_size] : buffer_sizes) {
+                if (buffer_size == 0)
+                    continue;
 
-        spv::Id buffer_container_type = b.makeStructType(buffer_container_member_types,
-            is_vert ? "vertexDataType" : "fragmentDataType");
+                const auto &entry = page_layout.entries.at(
+                    static_cast<std::size_t>(buffer_index)
+                );
 
-        b.addDecoration(buffer_container_type, spv::DecorationBlock);
-        if (translation_state.is_target_glsl) {
-            b.addDecoration(buffer_container_type, spv::DecorationGLSLShared);
-        }
+                SpirvUniformBufferInfo buffer_info;
+                buffer_info.base = static_cast<std::uint32_t>(last_base);
+                buffer_info.size = buffer_size * 16;
+                buffer_info.page_index = entry.page_index;
+                buffer_info.page_offset_bytes = entry.offset_bytes;
 
-        spv_params.buffer_container = b.createVariable(spv::NoPrecision, spv::StorageClassStorageBuffer, buffer_container_type,
-            is_vert ? "vertexData" : "fragmentData");
+                buffer_bases.emplace(buffer_index, last_base);
+                spv_params.buffers.emplace(buffer_index, buffer_info);
+                last_base += static_cast<int>(buffer_info.size);
+            }
 
-        b.addDecoration(spv_params.buffer_container, spv::DecorationRestrict);
-        b.addDecoration(spv_params.buffer_container, spv::DecorationNonWritable);
-        const int ssbo_binding = (is_vert ? 0 : 1) + (translation_state.is_vulkan ? 2 : 0);
-        b.addDecoration(spv_params.buffer_container, spv::DecorationBinding, ssbo_binding);
-        if (translation_state.is_vulkan)
-            b.addDecoration(spv_params.buffer_container, spv::DecorationDescriptorSet, 0);
+            // Each UBO page is a block containing one std140-compatible
+            // vec4 array. A vec4 array has a 16-byte stride in both paths.
+            for (std::size_t page = 0; page < page_layout.page_sizes.size(); ++page) {
+                const std::uint32_t vec4_count = page_layout.page_sizes[page] / 16;
+                if (vec4_count == 0)
+                    continue;
 
-        for (auto &[index, buffer] : spv_params.buffers) {
-            const std::string member_name = fmt::format("buffer{}", index);
-            b.addMemberDecoration(buffer_container_type, buffer.index_in_container, spv::DecorationOffset, buffer.base);
-            b.addMemberName(buffer_container_type, buffer.index_in_container, member_name.c_str());
+                const std::string page_name = fmt::format(
+                    "{}UniformPage{}",
+                    is_vert ? "vertex" : "fragment",
+                    page
+                );
+
+                const spv::Id page_array_type = b.makeArrayType(
+                    f32_v4_type,
+                    b.makeIntConstant(static_cast<int>(vec4_count)),
+                    0
+                );
+                b.addDecoration(page_array_type, spv::DecorationArrayStride, 16);
+
+                const spv::Id page_block_type = b.makeStructType(
+                    std::vector<spv::Id>{ page_array_type },
+                    page_name.c_str()
+                );
+                b.addDecoration(page_block_type, spv::DecorationBlock);
+                b.addMemberDecoration(page_block_type, 0, spv::DecorationOffset, 0);
+                b.addMemberName(page_block_type, 0, "data");
+
+                if (translation_state.is_target_glsl)
+                    b.addDecoration(page_block_type, spv::DecorationGLSLShared);
+
+                const spv::Id page_variable = b.createVariable(
+                    spv::NoPrecision,
+                    spv::StorageClassUniform,
+                    page_block_type,
+                    page_name.c_str()
+                );
+
+                const std::uint32_t binding_base = is_vert
+                    ? gxm::UBO_VERTEX_PAGE_BINDING_BASE
+                    : gxm::UBO_FRAGMENT_PAGE_BINDING_BASE;
+
+                b.addDecoration(
+                    page_variable,
+                    spv::DecorationBinding,
+                    static_cast<int>(binding_base + page)
+                );
+
+                spv_params.buffer_containers.push_back(page_variable);
+            }
+        } else {
+            std::vector<spv::Id> buffer_container_member_types;
+                    const bool is_vert = (program_type == SceGxmProgramType::Vertex);
+
+                    for (auto &[buffer_index, buffer_size] : buffer_sizes) {
+                        SpirvUniformBufferInfo buffer_info;
+                        buffer_info.base = last_base;
+                        buffer_info.size = buffer_size * 16;
+                        buffer_info.index_in_container = total_members++;
+
+                        buffer_bases.emplace(buffer_index, last_base);
+                        spv_params.buffers.emplace(buffer_index, buffer_info);
+
+                        last_base += buffer_size * 16;
+
+                        spv::Id buffer_type_arr = b.makeArrayType(f32_v4_type, b.makeIntConstant(buffer_size), 16);
+                        b.addDecoration(buffer_type_arr, spv::DecorationArrayStride, 16);
+
+                        buffer_container_member_types.push_back(buffer_type_arr);
+                    }
+
+                    spv::Id buffer_container_type = b.makeStructType(buffer_container_member_types,
+                        is_vert ? "vertexDataType" : "fragmentDataType");
+
+                    b.addDecoration(buffer_container_type, spv::DecorationBlock);
+                    if (translation_state.is_target_glsl) {
+                        b.addDecoration(buffer_container_type, spv::DecorationGLSLShared);
+                    }
+
+                    spv_params.buffer_container = b.createVariable(spv::NoPrecision, spv::StorageClassStorageBuffer, buffer_container_type,
+                        is_vert ? "vertexData" : "fragmentData");
+
+                    b.addDecoration(spv_params.buffer_container, spv::DecorationRestrict);
+                    b.addDecoration(spv_params.buffer_container, spv::DecorationNonWritable);
+                    const int ssbo_binding = (is_vert ? 0 : 1) + (translation_state.is_vulkan ? 2 : 0);
+                    b.addDecoration(spv_params.buffer_container, spv::DecorationBinding, ssbo_binding);
+                    if (translation_state.is_vulkan)
+                        b.addDecoration(spv_params.buffer_container, spv::DecorationDescriptorSet, 0);
+
+                    for (auto &[index, buffer] : spv_params.buffers) {
+                        const std::string member_name = fmt::format("buffer{}", index);
+                        b.addMemberDecoration(buffer_container_type, buffer.index_in_container, spv::DecorationOffset, buffer.base);
+                        b.addMemberName(buffer_container_type, buffer.index_in_container, member_name.c_str());
+                    }
         }
     }
 
@@ -1068,7 +1226,12 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
         translation_state.render_info_id = b.createVariable(spv::NoPrecision, spv::StorageClassUniform, render_buf_type, "renderVertInfo");
 
-        b.addDecoration(translation_state.render_info_id, spv::DecorationBinding, translation_state.is_vulkan ? 0 : 2);
+        b.addDecoration(
+            translation_state.render_info_id,
+            spv::DecorationBinding,
+            translation_state.is_vulkan ? 0 :
+                (features.support_shader_storage_buffer ? 2 : gxm::UBO_VERTEX_RENDER_INFO_BINDING)
+        );
         if (translation_state.is_vulkan)
             b.addDecoration(translation_state.render_info_id, spv::DecorationDescriptorSet, 0);
     }
@@ -1121,7 +1284,12 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
         translation_state.render_info_id = b.createVariable(spv::NoPrecision, spv::StorageClassUniform, render_buf_type, "renderFragInfo");
 
-        b.addDecoration(translation_state.render_info_id, spv::DecorationBinding, translation_state.is_vulkan ? 1 : 3);
+        b.addDecoration(
+            translation_state.render_info_id,
+            spv::DecorationBinding,
+            translation_state.is_vulkan ? 1 :
+                (features.support_shader_storage_buffer ? 3 : gxm::UBO_FRAGMENT_RENDER_INFO_BINDING)
+        );
         if (translation_state.is_vulkan)
             b.addDecoration(translation_state.render_info_id, spv::DecorationDescriptorSet, 0);
 
@@ -1149,9 +1317,35 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
                 usse::utils::buffer_address_access(b, spv_params, utils, features, dest, 0, b.makeIntConstant(0), sizeof(uint32_t), copy_size, host_idx);
             } else {
                 const uint32_t reg_block_size_in_f32v = std::min<uint32_t>(buffer.reg_block_size + 3, REG_SA_COUNT) / 4;
-                const auto spv_buffer = utils::create_access_chain(b, spv::StorageClassStorageBuffer, spv_params.buffer_container,
-                    { b.makeIntConstant(spv_params.buffers.at(host_idx).index_in_container) });
-                copy_uniform_block_to_register(b, spv_params.uniforms, spv_buffer, ite_copy, buffer.reg_start_offset, reg_block_size_in_f32v);
+                const auto &buffer_info = spv_params.buffers.at(host_idx);
+                if (!spv_params.buffer_containers.empty()) {
+                    copy_uniform_block_to_register(
+                        b,
+                        spv_params.uniforms,
+                        spv_params.buffer_containers.at(buffer_info.page_index),
+                        ite_copy,
+                        buffer.reg_start_offset,
+                        reg_block_size_in_f32v,
+                        spv::StorageClassUniform,
+                        0,
+                        buffer_info.page_offset_bytes / 16
+                    );
+                } else {
+                    const auto spv_buffer = utils::create_access_chain(
+                        b,
+                        spv::StorageClassStorageBuffer,
+                        spv_params.buffer_container,
+                        { b.makeIntConstant(buffer_info.index_in_container) }
+                    );
+                    copy_uniform_block_to_register(
+                        b,
+                        spv_params.uniforms,
+                        spv_buffer,
+                        ite_copy,
+                        buffer.reg_start_offset,
+                        reg_block_size_in_f32v
+                    );
+                }
             }
         }
     }
@@ -1474,7 +1668,27 @@ static void discard_masked_fragments(spv::Builder &b, const TranslationState &tr
 
     spv::Id sampled_type = b.makeFloatType(32);
     spv::Id v4 = b.makeVectorType(sampled_type, 4);
-    spv::Id texel = b.createOp(spv::OpImageRead, v4, { b.createLoad(translate_state.mask_id, spv::NoPrecision), current_coord });
+    spv::Id texel;
+
+    if (translate_state.mask_uses_sampled_texture) {
+        // Extract the image from the sampled image, then perform an integer texel fetch.
+        const spv::Id loaded_mask = b.createLoad(translate_state.mask_id, spv::NoPrecision);
+        const spv::Id image_type = b.getImageType(translate_state.mask_id);
+        const spv::Id mask_image = b.createUnaryOp(spv::OpImage, image_type, loaded_mask);
+
+        texel = b.createOp(spv::OpImageFetch, v4, {
+            mask_image,
+            current_coord,
+            spv::ImageOperandsLodMask,
+            b.makeIntConstant(0)
+        });
+    } else {
+        // Preserve the existing Vulkan storage-image read.
+        texel = b.createOp(spv::OpImageRead, v4, {
+            b.createLoad(translate_state.mask_id, spv::NoPrecision),
+            current_coord
+        });
+    }
     spv::Id rezero = b.makeFloatConstant(0.5f);
     spv::Id zero = b.makeCompositeConstant(v4, { rezero, rezero, rezero, rezero });
     spv::Id pred = b.createOp(spv::OpFOrdLessThan, b.makeVectorType(b.makeBoolType(), 4), { texel, zero });
@@ -2056,6 +2270,9 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
     // Generate parameters
     SpirvShaderParameters parameters = create_parameters(b, program, utils, features, translation_state, program_type, texture_queries);
 
+    if (!translation_state.uniform_buffer_layout_valid)
+        return {};
+
     if (!translation_state.is_maskupdate) {
         if (program.is_fragment()) {
             if (!translation_state.is_vulkan)
@@ -2134,7 +2351,7 @@ static std::string convert_spirv_to_glsl(const std::string &shader_name, SpirvCo
     options.version = 320;
     options.es = true;
 #else
-    options.version = 430;
+    options.version = static_cast<unsigned>(features.glsl_version);
     options.es = false;
     options.enable_420pack_extension = true;
 #endif
@@ -2143,12 +2360,76 @@ static std::string convert_spirv_to_glsl(const std::string &shader_name, SpirvCo
     // options.vertex.flip_vert_y = true;
 
     glsl.set_common_options(options);
+#ifndef __ANDROID__
+
+    // Vita3K GLSL 330 bitfield compatibility fallback.
+    if (options.version < 400) {
+        glsl.add_header_line("#extension GL_ARB_gpu_shader5 : enable");
+        glsl.add_header_line("#ifndef GL_ARB_gpu_shader5");
+
+        glsl.add_header_line("uint bitfieldExtract(uint value, int offset, int bits)");
+        glsl.add_header_line("{");
+        glsl.add_header_line("    if (bits <= 0) return 0u;");
+        glsl.add_header_line("    if (bits >= 32) return value;");
+        glsl.add_header_line("    return (value >> uint(offset)) & ((1u << uint(bits)) - 1u);");
+        glsl.add_header_line("}");
+
+        glsl.add_header_line("int bitfieldExtract(int value, int offset, int bits)");
+        glsl.add_header_line("{");
+        glsl.add_header_line("    if (bits <= 0) return 0;");
+        glsl.add_header_line("    if (bits >= 32) return value;");
+        glsl.add_header_line("    return (value << (32 - offset - bits)) >> (32 - bits);");
+        glsl.add_header_line("}");
+
+        glsl.add_header_line("uint bitfieldInsert(uint base, uint insert, int offset, int bits)");
+        glsl.add_header_line("{");
+        glsl.add_header_line("    if (bits <= 0) return base;");
+        glsl.add_header_line("    if (bits >= 32) return insert;");
+        glsl.add_header_line("    uint mask = ((1u << uint(bits)) - 1u) << uint(offset);");
+        glsl.add_header_line("    return (base & ~mask) | ((insert << uint(offset)) & mask);");
+        glsl.add_header_line("}");
+
+        glsl.add_header_line("int bitfieldInsert(int base, int insert, int offset, int bits)");
+        glsl.add_header_line("{");
+        glsl.add_header_line("    if (bits <= 0) return base;");
+        glsl.add_header_line("    if (bits >= 32) return insert;");
+        glsl.add_header_line("    uint ub = floatBitsToUint(intBitsToFloat(base));");
+        glsl.add_header_line("    uint ui = floatBitsToUint(intBitsToFloat(insert));");
+        glsl.add_header_line("    uint mask = ((1u << uint(bits)) - 1u) << uint(offset);");
+        glsl.add_header_line("    uint result = (ub & ~mask) | ((ui << uint(offset)) & mask);");
+        glsl.add_header_line("    return floatBitsToInt(uintBitsToFloat(result));");
+        glsl.add_header_line("}");
+
+        glsl.add_header_line("ivec2 bitfieldExtract(ivec2 v, int o, int b) { return ivec2(bitfieldExtract(v.x,o,b), bitfieldExtract(v.y,o,b)); }");
+        glsl.add_header_line("ivec3 bitfieldExtract(ivec3 v, int o, int b) { return ivec3(bitfieldExtract(v.x,o,b), bitfieldExtract(v.y,o,b), bitfieldExtract(v.z,o,b)); }");
+        glsl.add_header_line("ivec4 bitfieldExtract(ivec4 v, int o, int b) { return ivec4(bitfieldExtract(v.x,o,b), bitfieldExtract(v.y,o,b), bitfieldExtract(v.z,o,b), bitfieldExtract(v.w,o,b)); }");
+        glsl.add_header_line("uvec2 bitfieldExtract(uvec2 v, int o, int b) { return uvec2(bitfieldExtract(v.x,o,b), bitfieldExtract(v.y,o,b)); }");
+        glsl.add_header_line("uvec3 bitfieldExtract(uvec3 v, int o, int b) { return uvec3(bitfieldExtract(v.x,o,b), bitfieldExtract(v.y,o,b), bitfieldExtract(v.z,o,b)); }");
+        glsl.add_header_line("uvec4 bitfieldExtract(uvec4 v, int o, int b) { return uvec4(bitfieldExtract(v.x,o,b), bitfieldExtract(v.y,o,b), bitfieldExtract(v.z,o,b), bitfieldExtract(v.w,o,b)); }");
+
+        glsl.add_header_line("ivec2 bitfieldInsert(ivec2 a, ivec2 v, int o, int b) { return ivec2(bitfieldInsert(a.x,v.x,o,b), bitfieldInsert(a.y,v.y,o,b)); }");
+        glsl.add_header_line("ivec3 bitfieldInsert(ivec3 a, ivec3 v, int o, int b) { return ivec3(bitfieldInsert(a.x,v.x,o,b), bitfieldInsert(a.y,v.y,o,b), bitfieldInsert(a.z,v.z,o,b)); }");
+        glsl.add_header_line("ivec4 bitfieldInsert(ivec4 a, ivec4 v, int o, int b) { return ivec4(bitfieldInsert(a.x,v.x,o,b), bitfieldInsert(a.y,v.y,o,b), bitfieldInsert(a.z,v.z,o,b), bitfieldInsert(a.w,v.w,o,b)); }");
+        glsl.add_header_line("uvec2 bitfieldInsert(uvec2 a, uvec2 v, int o, int b) { return uvec2(bitfieldInsert(a.x,v.x,o,b), bitfieldInsert(a.y,v.y,o,b)); }");
+        glsl.add_header_line("uvec3 bitfieldInsert(uvec3 a, uvec3 v, int o, int b) { return uvec3(bitfieldInsert(a.x,v.x,o,b), bitfieldInsert(a.y,v.y,o,b), bitfieldInsert(a.z,v.z,o,b)); }");
+        glsl.add_header_line("uvec4 bitfieldInsert(uvec4 a, uvec4 v, int o, int b) { return uvec4(bitfieldInsert(a.x,v.x,o,b), bitfieldInsert(a.y,v.y,o,b), bitfieldInsert(a.z,v.z,o,b), bitfieldInsert(a.w,v.w,o,b)); }");
+
+        glsl.add_header_line("#endif");
+    }
+
+    // GLSL 3.30 needs this extension for packHalf2x16/unpackHalf2x16.
+    if (options.version < 420) {
+        glsl.require_extension("GL_ARB_shading_language_packing");
+    }
+#endif
     glsl.add_header_line("// Shader Name: " + shader_name);
 
-    if (features.direct_fragcolor && translation_state.last_frag_data_id != spv::NoResult) {
+    if ((features.direct_fragcolor || features.should_use_noncoherent_framebuffer_fetch())
+        && translation_state.last_frag_data_id != spv::NoResult) {
         // The first 0 is the input attachment index, which we specified as 0 for last_frag_data
         // the second 0 is the color location, we want what is gl_LastFragData[0]
-        glsl.remap_ext_framebuffer_fetch(0, 0, true);
+        // Coherent fetch is preferred; otherwise emit SPIRV-Cross's noncoherent output qualifier.
+        glsl.remap_ext_framebuffer_fetch(0, 0, features.direct_fragcolor);
     }
 
     if (translation_state.frag_coord_id != spv::NoResult) {
@@ -2211,7 +2492,7 @@ GeneratedShader convert_gxp(const SceGxmProgram &program, const std::string &sha
     bool force_shader_debug, const std::function<bool(const std::string &ext, const std::string &dump)> &dumper) {
     TranslationState translation_state;
     translation_state.is_fragment = program.is_fragment();
-    translation_state.is_maskupdate = maskupdate;
+    translation_state.is_maskupdate = maskupdate && translation_state.is_fragment;
     translation_state.is_target_glsl = (target == Target::GLSLOpenGL);
     translation_state.is_vulkan = (target == Target::SpirVVulkan);
     translation_state.hints = &hints;
@@ -2223,6 +2504,9 @@ GeneratedShader convert_gxp(const SceGxmProgram &program, const std::string &sha
 
     GeneratedShader shader{};
     shader.spirv = convert_gxp_to_spirv_impl(program, shader_hash, features, translation_state, force_shader_debug, dumper);
+
+    if (shader.spirv.empty())
+        return {};
 
     if (translation_state.is_target_glsl) {
         // also generate the glsl file

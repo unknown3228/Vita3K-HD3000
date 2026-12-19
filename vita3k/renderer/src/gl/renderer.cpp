@@ -44,14 +44,24 @@
 #include <cstring>
 #include <mutex>
 #include <string_view>
+#include <vector>
 
 namespace renderer::gl {
 
-GLContext::GLContext()
-    : vertex_stream_ring_buffer(GL_ARRAY_BUFFER, MiB(128))
+GLContext::GLContext(
+    const bool use_ubo_fallback,
+    const std::uint32_t page_size,
+    const std::uint32_t max_pages
+)
+    : use_ubo_uniforms(use_ubo_fallback)
+    , uniform_buffer_page_size(page_size)
+    , uniform_buffer_max_pages(max_pages)
+    , vertex_stream_ring_buffer(GL_ARRAY_BUFFER, MiB(128))
     , index_stream_ring_buffer(GL_ELEMENT_ARRAY_BUFFER, MiB(64))
-    , vertex_uniform_stream_ring_buffer(GL_SHADER_STORAGE_BUFFER, MiB(256))
-    , fragment_uniform_stream_ring_buffer(GL_SHADER_STORAGE_BUFFER, MiB(256))
+    , vertex_uniform_stream_ring_buffer(
+          use_ubo_fallback ? GL_UNIFORM_BUFFER : GL_SHADER_STORAGE_BUFFER, MiB(256))
+    , fragment_uniform_stream_ring_buffer(
+          use_ubo_fallback ? GL_UNIFORM_BUFFER : GL_SHADER_STORAGE_BUFFER, MiB(256))
     , vertex_info_uniform_buffer(GL_UNIFORM_BUFFER, MiB(8))
     , fragment_info_uniform_buffer(GL_UNIFORM_BUFFER, MiB(8)) {
     std::memset(&previous_vert_info, 0, sizeof(shader::RenderVertUniformBlock));
@@ -197,7 +207,8 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
     LOG_INFO("GL_SHADING_LANGUAGE_VERSION = {}", gl_shading_language_version);
 
 #ifndef NDEBUG
-    glDebugMessageCallback(reinterpret_cast<GLDEBUGPROC>(debug_output_callback), nullptr);
+    if (glad_glDebugMessageCallback)
+        glDebugMessageCallback(reinterpret_cast<GLDEBUGPROC>(debug_output_callback), nullptr);
 #endif
 
     int total_extensions = 0;
@@ -207,6 +218,7 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
         { "GL_ARB_fragment_shader_interlock", &gl_state.features.support_shader_interlock },
         { "GL_ARB_texture_barrier", &gl_state.features.support_texture_barrier },
         { "GL_EXT_shader_framebuffer_fetch", &gl_state.features.direct_fragcolor },
+        { "GL_EXT_shader_framebuffer_fetch_non_coherent", &gl_state.features.support_noncoherent_fragcolor },
         { "GL_ARB_gl_spirv", &gl_state.features.spirv_shader },
         { "GL_ARB_get_texture_sub_image", &gl_state.features.support_get_texture_sub_image },
         { "GL_EXT_shader_image_load_formatted", &gl_state.features.support_unknown_format },
@@ -223,12 +235,87 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
         }
     }
 
+    if (gl_state.features.should_use_noncoherent_framebuffer_fetch()) {
+        gl_state.framebuffer_fetch_barrier =
+            reinterpret_cast<FramebufferFetchBarrierProc>(
+                s_frame ? s_frame->get_proc_address("glFramebufferFetchBarrierEXT") : nullptr);
+        if (!gl_state.framebuffer_fetch_barrier) {
+            gl_state.features.support_noncoherent_fragcolor = false;
+            LOG_WARN("GL_EXT_shader_framebuffer_fetch_non_coherent is advertised, but glFramebufferFetchBarrierEXT could not be loaded; disabling the experimental path");
+        } else {
+            LOG_WARN("Non-coherent framebuffer fetch enabled for diagnostics; explicit barriers only order previous commands, not overlapping fragments within one draw");
+        }
+    }
+
+    gl_state.features.support_image_load_store =
+        (GLAD_GL_VERSION_4_2 || GLAD_GL_ARB_shader_image_load_store) &&
+        glad_glBindImageTexture != nullptr && glad_glMemoryBarrier != nullptr;
+
+    gl_state.features.support_shader_storage_buffer = GLAD_GL_VERSION_4_3 != 0;
+    gl_state.features.glsl_version =
+        gl_state.features.support_shader_storage_buffer ? 430u : 330u;
+
+    if (!gl_state.features.support_shader_storage_buffer) {
+        GLint max_uniform_block_size = 0;
+        GLint max_vertex_uniform_blocks = 0;
+        GLint max_fragment_uniform_blocks = 0;
+        GLint max_combined_uniform_blocks = 0;
+        GLint max_uniform_buffer_bindings = 0;
+
+        glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &max_uniform_block_size);
+        glGetIntegerv(GL_MAX_VERTEX_UNIFORM_BLOCKS, &max_vertex_uniform_blocks);
+        glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_BLOCKS, &max_fragment_uniform_blocks);
+        glGetIntegerv(GL_MAX_COMBINED_UNIFORM_BLOCKS, &max_combined_uniform_blocks);
+        glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &max_uniform_buffer_bindings);
+
+        // Keep pages at or below 64 KiB and align their size to vec4.
+        if (max_uniform_block_size > 64 * 1024)
+            max_uniform_block_size = 64 * 1024;
+        max_uniform_block_size &= ~15;
+
+        GLint pages = 14;
+        GLint stage_pages =
+            (max_vertex_uniform_blocks < max_fragment_uniform_blocks
+                ? max_vertex_uniform_blocks : max_fragment_uniform_blocks) - 1;
+        GLint binding_pages = (max_uniform_buffer_bindings - 2) / 2;
+        GLint combined_pages = max_combined_uniform_blocks / 2 - 1;
+
+        if (stage_pages < pages)
+            pages = stage_pages;
+        if (binding_pages < pages)
+            pages = binding_pages;
+        if (combined_pages < pages)
+            pages = combined_pages;
+        if (pages < 0)
+            pages = 0;
+
+        gl_state.features.uniform_buffer_page_size =
+            static_cast<std::uint32_t>(max_uniform_block_size);
+        gl_state.features.uniform_buffer_max_pages =
+            static_cast<std::uint32_t>(pages);
+
+        if (max_uniform_block_size < 16 || pages < 1) {
+            LOG_ERROR("OpenGL UBO fallback is unavailable: insufficient uniform buffer limits");
+            return false;
+        }
+
+        LOG_INFO(
+            "OpenGL SSBO unavailable; UBO fallback limits: page size {} bytes, up to {} pages per shader stage",
+            gl_state.features.uniform_buffer_page_size,
+            gl_state.features.uniform_buffer_max_pages
+        );
+    }
+
+    if (!gl_state.features.support_image_load_store) {
+        LOG_WARN("OpenGL image load/store is unavailable; image-based blending will be disabled");
+    }
+
     if (gl_state.features.direct_fragcolor) {
         LOG_INFO("Your GPU supports direct access to last fragment color. Your performance with programmable blending games will be optimized.");
-    } else if (gl_state.features.support_shader_interlock) {
+    } else if (gl_state.features.should_use_shader_interlock()) {
         LOG_INFO("Your GPU supports shader interlock, some games that use programmable blending will have better performance.");
-    } else if (gl_state.features.support_texture_barrier) {
-        LOG_INFO("Your GPU only supports texture barrier, performance may not be good on programmable blending games.");
+    } else if (gl_state.features.should_use_texture_barrier()) {
+        LOG_INFO("Your GPU supports texture-barrier-based programmable blending, performance may not be good.");
         LOG_WARN("Consider upgrading to a GPU that has shader interlock.");
     } else {
         LOG_INFO("Your GPU doesn't support extensions that make programmable blending possible. Some games may have broken graphics.");
@@ -238,12 +325,14 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
 #ifdef __ANDROID__
     gl_state.features.use_mask_bit = false;
 #else
-    // Some AMD integrated GPUs return zero from imageLoad() on the mask texture after
-    // sync_mask() cleared it with glClearTexImage (fast clear metadata is not resolved
-    // for read-only image bindings), which turns the whole frame black.
+    // OpenGL mask writes use an FBO; reads use a regular sampled texture.
+    // Neither operation requires image load/store support.
     gl_state.features.use_mask_bit = !config.current_config.disable_mask_bit;
+
     if (config.current_config.disable_mask_bit)
         LOG_WARN("Mask bit emulation is disabled by the settings");
+    else if (!gl_state.features.support_image_load_store)
+        LOG_INFO("Mask bit emulation is using the sampled-texture fallback");
 #endif
 
     return gl_state.init();
@@ -261,7 +350,18 @@ bool GLState::init() {
         LOG_WARN("Failed to initialize overlay renderer, overlays will be disabled");
     }
 
-    shader_version = fmt::format("v{}", shader::CURRENT_VERSION);
+    shader_version = fmt::format(
+        "v{}{}{}{}{}",
+        shader::CURRENT_VERSION,
+        this->features.support_shader_storage_buffer ? "" : "-gl33-ubo",
+        (!this->features.support_image_load_store && this->features.use_mask_bit)
+            ? "-masktex-vfix1"
+            : "",
+        this->features.should_use_noncoherent_framebuffer_fetch() ? "-fbfetch-nc-test" : "",
+        (!this->features.support_image_load_store && this->features.use_mask_bit)
+            ? "-maskunit15-test"
+            : ""
+    );
 
     return true;
 }
@@ -273,7 +373,57 @@ void GLState::late_init(const Config &cfg, const std::string_view game_id, MemSt
 bool create(std::unique_ptr<Context> &context) {
     R_PROFILE(__func__);
 
-    context = std::make_unique<GLContext>();
+    const bool use_ubo_fallback = GLAD_GL_VERSION_4_3 == 0;
+    std::uint32_t page_size = 0;
+    std::uint32_t max_pages = 0;
+
+    if (use_ubo_fallback) {
+        GLint max_uniform_block_size = 0;
+        GLint max_vertex_uniform_blocks = 0;
+        GLint max_fragment_uniform_blocks = 0;
+        GLint max_combined_uniform_blocks = 0;
+        GLint max_uniform_buffer_bindings = 0;
+
+        glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &max_uniform_block_size);
+        glGetIntegerv(GL_MAX_VERTEX_UNIFORM_BLOCKS, &max_vertex_uniform_blocks);
+        glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_BLOCKS, &max_fragment_uniform_blocks);
+        glGetIntegerv(GL_MAX_COMBINED_UNIFORM_BLOCKS, &max_combined_uniform_blocks);
+        glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &max_uniform_buffer_bindings);
+
+        if (max_uniform_block_size > 64 * 1024)
+            max_uniform_block_size = 64 * 1024;
+        max_uniform_block_size &= ~15;
+
+        GLint pages = static_cast<GLint>(gxm::UBO_MAX_PAGE_BINDINGS);
+        const GLint stage_pages =
+            (max_vertex_uniform_blocks < max_fragment_uniform_blocks
+                ? max_vertex_uniform_blocks : max_fragment_uniform_blocks) - 1;
+        const GLint binding_pages = (max_uniform_buffer_bindings - 2) / 2;
+        const GLint combined_pages = max_combined_uniform_blocks / 2 - 1;
+
+        if (stage_pages < pages)
+            pages = stage_pages;
+        if (binding_pages < pages)
+            pages = binding_pages;
+        if (combined_pages < pages)
+            pages = combined_pages;
+        if (pages < 0)
+            pages = 0;
+
+        if (max_uniform_block_size < 16 || pages < 1) {
+            LOG_ERROR("Cannot create OpenGL context: UBO fallback limits are insufficient");
+            return false;
+        }
+
+        page_size = static_cast<std::uint32_t>(max_uniform_block_size);
+        max_pages = static_cast<std::uint32_t>(pages);
+    }
+
+    context = std::make_unique<GLContext>(
+        use_ubo_fallback,
+        page_size,
+        max_pages
+    );
     GLContext *gl_context = reinterpret_cast<GLContext *>(context.get());
 
     const bool init_result = gl_context->vertex_array.init(glGenVertexArrays, glDeleteVertexArrays);
@@ -311,15 +461,38 @@ bool create(GLState &state, std::unique_ptr<RenderTarget> &rt, const SceGxmRende
     if (state.features.use_mask_bit) {
         render_target->masktexture.init(glGenTextures, glDeleteTextures);
         glBindTexture(GL_TEXTURE_2D, render_target->masktexture[0]);
-        // we need to make the masktexture format immutable, otherwise image load operations
-        // won't work on mesa drivers
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_target->width, render_target->height);
+        // Prefer immutable storage when available. A mutable RGBA8 texture is
+        // sufficient for the framebuffer-write / sampled-read mask implementation.
+        if (glad_glTexStorage2D != nullptr) {
+            glTexStorage2D(
+                GL_TEXTURE_2D, 1, GL_RGBA8,
+                render_target->width, render_target->height
+            );
+        } else {
+            glTexImage2D(
+                GL_TEXTURE_2D, 0, GL_RGBA8,
+                render_target->width, render_target->height,
+                0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr
+            );
+        }
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glBindFramebuffer(GL_FRAMEBUFFER, render_target->maskbuffer[0]);
         glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, render_target->masktexture[0], 0);
         GLenum drawbuffers[1] = { GL_COLOR_ATTACHMENT0 };
         glDrawBuffers(1, drawbuffers);
+
+        const GLenum mask_fbo_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        LOG_INFO(
+            "Mask sampled-texture FBO: status=0x{:04X} ({}) size={}x{} fbo={} texture={}",
+            static_cast<unsigned>(mask_fbo_status),
+            mask_fbo_status == GL_FRAMEBUFFER_COMPLETE ? "complete" : "INCOMPLETE",
+            render_target->width,
+            render_target->height,
+            static_cast<GLuint>(render_target->maskbuffer[0]),
+            static_cast<GLuint>(render_target->masktexture[0])
+        );
+
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
@@ -923,6 +1096,168 @@ void GLState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
 #else
             glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, standard_swizzle);
 #endif
+        }
+
+        static std::uint32_t presentation_probe_count = 0;
+        const std::uint32_t presentation_probe_frame = ++presentation_probe_count;
+
+        if (presentation_probe_frame <= 8 || presentation_probe_frame % 120 == 0) {
+            GLint probe_width = 0;
+            GLint probe_height = 0;
+            GLint probe_format = 0;
+
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &probe_width);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &probe_height);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &probe_format);
+
+            LOG_INFO(
+                "PRESENTATION PROBE #{}: base=0x{:X} pitch={} format={} image={}x{} "
+                "handle={} fallback={} GLtex={}x{} ifmt=0x{:X} "
+                "uv=[{:.3f},{:.3f},{:.3f},{:.3f}] logical={}x{} default_fbo={}",
+                presentation_probe_frame,
+                static_cast<std::uint64_t>(display_frame.base.address()),
+                display_frame.pitch,
+                display_frame.pixelformat,
+                display_frame.image_size.x,
+                display_frame.image_size.y,
+                static_cast<GLuint>(surface_handle),
+                !need_uv,
+                probe_width,
+                probe_height,
+                static_cast<unsigned int>(probe_format),
+                uvs[0], uvs[1], uvs[2], uvs[3],
+                texture_size.x, texture_size.y,
+                default_fbo
+            );
+        }
+
+
+        // One-shot readback of the actual guest presentation surface.
+        static bool presentation_readback_done = false;
+
+        if (!presentation_readback_done && presentation_probe_frame >= 120 && need_uv && surface_handle != 0) {
+            GLint read_width = 0;
+            GLint read_height = 0;
+            GLint read_format = 0;
+
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &read_width);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &read_height);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &read_format);
+
+            if (read_width > 0 && read_height > 0 && read_format == GL_RGBA8) {
+                presentation_readback_done = true;
+
+                GLint previous_texture = 0;
+                GLint previous_pack_buffer = 0;
+                GLint previous_pack_alignment = 0;
+                GLint previous_pack_row_length = 0;
+                GLint previous_pack_skip_pixels = 0;
+                GLint previous_pack_skip_rows = 0;
+
+                glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
+                glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous_pack_buffer);
+                glGetIntegerv(GL_PACK_ALIGNMENT, &previous_pack_alignment);
+                glGetIntegerv(GL_PACK_ROW_LENGTH, &previous_pack_row_length);
+                glGetIntegerv(GL_PACK_SKIP_PIXELS, &previous_pack_skip_pixels);
+                glGetIntegerv(GL_PACK_SKIP_ROWS, &previous_pack_skip_rows);
+
+                const GLenum read_error_before = glGetError();
+
+                const std::size_t pixel_count =
+                    static_cast<std::size_t>(read_width) *
+                    static_cast<std::size_t>(read_height);
+                std::vector<GLubyte> pixels(pixel_count * 4u);
+
+                if (previous_pack_buffer != 0)
+                    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+                glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                const GLenum read_error_after = glGetError();
+                const bool readback_ok = read_error_after == GL_NO_ERROR;
+
+                std::size_t black_pixels = 0;
+                std::size_t nonblack_pixels = 0;
+                std::size_t alpha_zero_pixels = 0;
+                std::size_t alpha_nonzero_pixels = 0;
+                GLubyte channel_min[4] = {255, 255, 255, 255};
+                GLubyte channel_max[4] = {0, 0, 0, 0};
+                GLubyte sample_center[4] = {};
+                GLubyte sample_quarter[4] = {};
+
+                if (readback_ok) {
+                    for (std::size_t i = 0; i < pixels.size(); i += 4) {
+                        bool rgb_zero = true;
+
+                        for (std::size_t c = 0; c < 4; ++c) {
+                            if (pixels[i + c] < channel_min[c])
+                                channel_min[c] = pixels[i + c];
+                            if (pixels[i + c] > channel_max[c])
+                                channel_max[c] = pixels[i + c];
+                            if (c < 3 && pixels[i + c] != 0)
+                                rgb_zero = false;
+                        }
+
+                        if (rgb_zero)
+                            ++black_pixels;
+                        else
+                            ++nonblack_pixels;
+
+                        if (pixels[i + 3] == 0)
+                            ++alpha_zero_pixels;
+                        else
+                            ++alpha_nonzero_pixels;
+                    }
+
+                    const std::size_t center =
+                        (static_cast<std::size_t>(read_height / 2) * read_width
+                            + read_width / 2) * 4u;
+                    const std::size_t quarter =
+                        (static_cast<std::size_t>(read_height / 4) * read_width
+                            + read_width / 4) * 4u;
+
+                    for (std::size_t c = 0; c < 4; ++c) {
+                        sample_center[c] = pixels[center + c];
+                        sample_quarter[c] = pixels[quarter + c];
+                    }
+                }
+
+                glPixelStorei(GL_PACK_ALIGNMENT, previous_pack_alignment);
+                glPixelStorei(GL_PACK_ROW_LENGTH, previous_pack_row_length);
+                glPixelStorei(GL_PACK_SKIP_PIXELS, previous_pack_skip_pixels);
+                glPixelStorei(GL_PACK_SKIP_ROWS, previous_pack_skip_rows);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(previous_pack_buffer));
+                glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
+
+                LOG_WARN(
+                    "PRESENTATION TEXTURE READBACK: frame={} texture={} size={}x{} "
+                    "format=0x{:X} black_rgb={} nonblack_rgb={} "
+                    "alpha_zero={} alpha_nonzero={} "
+                    "min=[{},{},{},{}] max=[{},{},{},{}] "
+                    "center=[{},{},{},{}] quarter=[{},{},{},{}] "
+                    "readback_ok={} error_before=0x{:04X} error_after=0x{:04X}",
+                    presentation_probe_frame,
+                    static_cast<GLuint>(surface_handle),
+                    read_width,
+                    read_height,
+                    static_cast<unsigned int>(read_format),
+                    black_pixels,
+                    nonblack_pixels,
+                    alpha_zero_pixels,
+                    alpha_nonzero_pixels,
+                    channel_min[0], channel_min[1], channel_min[2], channel_min[3],
+                    channel_max[0], channel_max[1], channel_max[2], channel_max[3],
+                    sample_center[0], sample_center[1], sample_center[2], sample_center[3],
+                    sample_quarter[0], sample_quarter[1], sample_quarter[2], sample_quarter[3],
+                    readback_ok,
+                    static_cast<unsigned int>(read_error_before),
+                    static_cast<unsigned int>(read_error_after)
+                );
+            }
         }
 
         glBindTexture(GL_TEXTURE_2D, last_texture);

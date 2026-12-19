@@ -17,10 +17,18 @@
 
 #pragma once
 
+#include <cstdint>
+
 struct FeatureState {
     bool support_shader_interlock = false; ///< First option for blending. Using this with ordered execution mode.
     bool support_texture_barrier = false; ///< Second option for blending. Slower but work on 3 vendors.
+    bool support_image_load_store = true; ///< Storage image operations are available (OpenGL capability; Vulkan keeps its existing behavior).
+    bool support_shader_storage_buffer = true; ///< OpenGL SSBO support; Vulkan retains its existing storage-buffer path.
+    std::uint32_t uniform_buffer_page_size = 64u * 1024u;
+    std::uint32_t uniform_buffer_max_pages = 14;
+    std::uint32_t glsl_version = 430;
     bool direct_fragcolor = false;
+    bool support_noncoherent_fragcolor = false; ///< Experimental OpenGL framebuffer fetch with explicit draw-to-draw barriers.
     bool spirv_shader = false;
     bool support_get_texture_sub_image = false;
     bool preserve_f16_nan_as_u16 = false; ///< Emit store of 4xU16 to draw buffer 1. This buffer is expected to be U16U16U16U16, which can be casted to F16F16F16F16. This is to preserve some drivers's behaviour of casting NaN to default value when store in framebuffer, not keeping its original value.
@@ -32,18 +40,22 @@ struct FeatureState {
     bool use_texture_viewport = false; ///< Are we using texture viewports in the shader
 
     bool is_programmable_blending_supported() const {
-        return support_shader_interlock || support_texture_barrier || direct_fragcolor;
+        return direct_fragcolor || (support_image_load_store && (support_shader_interlock || support_texture_barrier));
     }
 
     bool is_programmable_blending_need_to_bind_color_attachment() const {
-        return (support_texture_barrier || support_shader_interlock) && !direct_fragcolor;
+        return support_image_load_store && (support_texture_barrier || support_shader_interlock) && !direct_fragcolor;
     }
 
     bool should_use_shader_interlock() const {
-        return support_shader_interlock && !direct_fragcolor;
+        return support_image_load_store && support_shader_interlock && !direct_fragcolor;
     }
 
     bool should_use_texture_barrier() const {
-        return support_texture_barrier && !support_shader_interlock && !direct_fragcolor;
+        return support_image_load_store && support_texture_barrier && !support_shader_interlock && !direct_fragcolor;
+    }
+
+    bool should_use_noncoherent_framebuffer_fetch() const {
+        return support_noncoherent_fragcolor && !direct_fragcolor;
     }
 };

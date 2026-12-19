@@ -619,7 +619,8 @@ void GLSurfaceCache::save_scene_start(GLColorSurfaceCacheInfo &info) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     }
 
-    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    if (GLAD_GL_VERSION_4_2 || GLAD_GL_ARB_shader_image_load_store)
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
     glCopyImageSubData(info.gl_texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, info.scene_start_texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, width, height, 1);
 }
 
@@ -668,7 +669,8 @@ GLuint GLSurfaceCache::retrieve_srgb_copy(GLuint texture, bool *created) {
             *created = true;
     }
 
-    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    if (GLAD_GL_VERSION_4_2 || GLAD_GL_ARB_shader_image_load_store)
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
     glCopyImageSubData(texture, GL_TEXTURE_2D, 0, 0, 0, 0, copy->texture[0], GL_TEXTURE_2D, 0, 0, 0, 0, width, height, 1);
     return copy->texture[0];
 }
@@ -703,7 +705,8 @@ void GLSurfaceCache::set_color_surface_srgb(Ptr<void> address, bool srgb) {
 
     info.srgb = srgb;
     // earlier draws may have written the surface through image stores, the copy must see them
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+    if (GLAD_GL_VERSION_4_2 || GLAD_GL_ARB_shader_image_load_store)
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
     const GLenum internal_format = srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
     respecify_keeping_content(info.gl_texture[0], internal_format, info.width, info.height);
     if (info.gl_ping_pong_texture[0])
@@ -987,8 +990,43 @@ GLuint GLSurfaceCache::retrieve_framebuffer_handle(const State &state, const Mem
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         LOG_ERROR("Framebuffer is not completed. Proceed anyway...");
 
+    // Read-only diagnostic: inspect GL state affecting the initial FBO clear.
+    static unsigned fbo_clear_state_probe_count = 0;
+    if (fbo_clear_state_probe_count < 8) {
+        ++fbo_clear_state_probe_count;
+
+        GLboolean color_mask[4] = {};
+        GLboolean depth_mask = GL_FALSE;
+        GLint stencil_mask = 0;
+        GLint scissor_box[4] = {};
+        GLint framebuffer_binding = 0;
+        GLint draw_buffer = 0;
+
+        glGetBooleanv(GL_COLOR_WRITEMASK, color_mask);
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_mask);
+        glGetIntegerv(GL_STENCIL_WRITEMASK, &stencil_mask);
+        glGetIntegerv(GL_SCISSOR_BOX, scissor_box);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer_binding);
+        glGetIntegerv(GL_DRAW_BUFFER, &draw_buffer);
+
+        LOG_INFO(
+            "FBO CLEAR STATE PROBE #{}: color_texture={} ds_texture={} "
+            "fbo={} draw_buffer=0x{:04X} color_mask={}{}{}{} "
+            "depth_mask={} stencil_mask=0x{:X} scissor_enabled={} "
+            "scissor_box=[{},{},{},{}]",
+            fbo_clear_state_probe_count, color_handle, ds_handle,
+            framebuffer_binding, draw_buffer,
+            int(color_mask[0]), int(color_mask[1]),
+            int(color_mask[2]), int(color_mask[3]),
+            int(depth_mask), stencil_mask,
+            int(glIsEnabled(GL_SCISSOR_TEST)),
+            scissor_box[0], scissor_box[1],
+            scissor_box[2], scissor_box[3]
+        );
+    }
+
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClearDepthf(1.0f);
+    clear_depth(1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 

@@ -205,6 +205,12 @@ static shader::GeneratedShader load_shader_generic(shader::Target target, const 
 
     shader::GeneratedShader source = shader::convert_gxp(program, hash_text, features, target, hints, maskupdate, false, write_data_with_ext);
 
+    if ((target == shader::Target::GLSLOpenGL && source.glsl.empty()) ||
+        (target != shader::Target::GLSLOpenGL && source.spirv.empty())) {
+        LOG_ERROR("Shader generation failed for {} shader {}", shader_type_str, hash_text);
+        return source;
+    }
+
     // Copy shader generate to shaders cache
     const auto shaders_cache_path = fs::path(shader_cache_path);
     fs::create_directories(shaders_cache_path);

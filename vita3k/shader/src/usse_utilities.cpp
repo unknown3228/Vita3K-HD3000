@@ -26,6 +26,7 @@
 #include <SPIRV/GLSL.std.450.h>
 #include <features/state.h>
 
+#include <algorithm>
 #include <bitset>
 
 namespace shader::usse::utils {
@@ -501,7 +502,13 @@ static spv::Function *make_f16_pack_func(spv::Builder &b, const SpirvUtilFunctio
     return f16_pack_func;
 }
 
-static spv::Function *make_fetch_memory_func_for_array(spv::Builder &b, spv::Id buffer_container, const SpirvUniformBufferInfo &info, const int buffer_index) {
+static spv::Function *make_fetch_memory_func_for_array(
+    spv::Builder &b,
+    spv::Id buffer_container,
+    const SpirvUniformBufferInfo &info,
+    const int buffer_index,
+    const bool ubo_container
+) {
     // The address can be unaligned, so we load two words around address / 4 and combine them.
     // | = address
     // s = memory[address/4] (source)
@@ -512,6 +519,7 @@ static spv::Function *make_fetch_memory_func_for_array(spv::Builder &b, spv::Id 
     spv::Id type_f32 = b.makeFloatType(32);
     spv::Id type_ui32 = b.makeUintType(32);
     spv::Id type_i32 = b.makeIntType(32);
+    spv::Id type_bool = b.makeBoolType();
     spv::Block *func_block;
     spv::Block *last_build_point = b.getBuildPoint();
 
@@ -542,14 +550,69 @@ static spv::Function *make_fetch_memory_func_for_array(spv::Builder &b, spv::Id 
     spv::Id rem_in_bits = b.createBinOp(spv::OpIMul, type_i32, rem, eight_cst);
     spv::Id rem_inv_in_bits = b.createBinOp(spv::OpIMul, type_i32, rem_inv, eight_cst);
 
-    spv::Id src = b.createLoad(utils::create_access_chain(b, spv::StorageClassStorageBuffer, buffer_container, { b.makeIntConstant(info.index_in_container), base_vector, base_offset }), spv::NoPrecision);
+    const auto make_buffer_access = [&](spv::Id vector_index, spv::Id component_index) {
+        if (ubo_container) {
+            vector_index = b.createBinOp(
+                spv::OpIAdd,
+                type_i32,
+                vector_index,
+                b.makeIntConstant(static_cast<int>(info.page_offset_bytes / 16))
+            );
+            return utils::create_access_chain(
+                b,
+                spv::StorageClassUniform,
+                buffer_container,
+                { b.makeIntConstant(0), vector_index, component_index }
+            );
+        }
+
+        return utils::create_access_chain(
+            b,
+            spv::StorageClassStorageBuffer,
+            buffer_container,
+            { b.makeIntConstant(info.index_in_container), vector_index, component_index }
+        );
+    };
+
+    spv::Id src = b.createLoad(
+        make_buffer_access(base_vector, base_offset),
+        spv::NoPrecision
+    );
 
     spv::Id friend_offset = b.createBinOp(spv::OpIAdd, type_i32, base_offset, one_cst);
     spv::Id friend_vector = b.createBinOp(spv::OpIAdd, type_i32, base_vector, b.createBinOp(spv::OpSDiv, type_i32, friend_offset, b.makeIntConstant(4)));
 
     friend_offset = b.createBinOp(spv::OpSRem, type_i32, friend_offset, four_cst);
 
-    spv::Id src_friend = b.createLoad(utils::create_access_chain(b, spv::StorageClassStorageBuffer, buffer_container, { b.makeIntConstant(info.index_in_container), friend_vector, friend_offset }), spv::NoPrecision);
+    // The second word may cross the end of this guest buffer.
+    // Clamp its physical access to the last valid vec4 and use zero
+    // for the out-of-range part, rather than reading the next guest buffer.
+    const int buffer_vec4_count = static_cast<int>(info.size / 16);
+    const spv::Id friend_out_of_range = b.createBinOp(
+        spv::OpSGreaterThanEqual,
+        type_bool,
+        friend_vector,
+        b.makeIntConstant(buffer_vec4_count)
+    );
+    const spv::Id safe_friend_vector = b.createTriOp(
+        spv::OpSelect,
+        type_i32,
+        friend_out_of_range,
+        b.makeIntConstant(std::max(0, buffer_vec4_count - 1)),
+        friend_vector
+    );
+
+    spv::Id src_friend = b.createLoad(
+        make_buffer_access(safe_friend_vector, friend_offset),
+        spv::NoPrecision
+    );
+    src_friend = b.createTriOp(
+        spv::OpSelect,
+        type_f32,
+        friend_out_of_range,
+        b.makeFloatConstant(0.0f),
+        src_friend
+    );
     spv::Id src_casted = b.createUnaryOp(spv::OpBitcast, type_ui32, src);
     spv::Id src_friend_casted = b.createUnaryOp(spv::OpBitcast, type_ui32, src_friend);
 
@@ -582,6 +645,8 @@ static spv::Function *make_fetch_memory_func(spv::Builder &b, const SpirvShaderP
 
     std::stack<std::unique_ptr<spv::Builder::If>> fetch_stacks;
 
+    const bool use_ubo_container = !params.buffer_containers.empty();
+
     for (auto &[index, buffer_info] : params.buffers) {
         if (!fetch_stacks.empty()) {
             fetch_stacks.top()->makeBeginElse();
@@ -598,7 +663,17 @@ static spv::Function *make_fetch_memory_func(spv::Builder &b, const SpirvShaderP
         fetch_stacks.push(std::make_unique<spv::Builder::If>(need_final, spv::SelectionControlMaskNone, b));
 
         spv::Id subtracted_base = b.createBinOp(spv::OpISub, type_i32, addr, range_begin);
-        spv::Function *access_func = make_fetch_memory_func_for_array(b, params.buffer_container, buffer_info, index);
+        const spv::Id buffer_container = use_ubo_container
+            ? params.buffer_containers.at(buffer_info.page_index)
+            : params.buffer_container;
+
+        spv::Function *access_func = make_fetch_memory_func_for_array(
+            b,
+            buffer_container,
+            buffer_info,
+            index,
+            use_ubo_container
+        );
 
         b.makeReturn(false, b.createFunctionCall(access_func, { subtracted_base }));
     }

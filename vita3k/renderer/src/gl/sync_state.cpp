@@ -32,6 +32,8 @@
 #include <shader/spirv_recompiler.h>
 
 #include <cmath>
+#include <cstddef>
+#include <vector>
 
 namespace renderer::gl {
 
@@ -113,19 +115,43 @@ static GLenum translate_stencil_func(SceGxmStencilFunc stencil_func) {
 void sync_mask(const GLState &state, GLContext &context, const MemState &mem) {
     GLubyte initial_byte = context.record.depth_stencil_surface.mask ? 0xFF : 0;
 
-#ifdef __ANDROID__
-    auto width = context.render_target->width;
-    auto height = context.render_target->height;
-    std::vector<GLubyte> emptyData(width * height * 4, initial_byte);
-    GLint texId;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texId);
+    // Keep the fast clear when the driver exposes it.
+    if (glad_glClearTexImage != nullptr) {
+        GLubyte clear_bytes[4] = {
+            initial_byte, initial_byte, initial_byte, initial_byte
+        };
+        glClearTexImage(
+            context.render_target->masktexture[0],
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            clear_bytes
+        );
+        return;
+    }
+
+    // OpenGL 3.3 fallback: upload a uniformly initialized RGBA texture.
+    const auto width = context.render_target->width;
+    const auto height = context.render_target->height;
+
+    const std::size_t byte_count =
+        static_cast<std::size_t>(width) *
+        static_cast<std::size_t>(height) * 4u;
+
+    std::vector<GLubyte> empty_data(byte_count, initial_byte);
+
+    GLint previous_texture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
+
     glBindTexture(GL_TEXTURE_2D, context.render_target->masktexture[0]);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, &emptyData[0]);
-    glBindTexture(GL_TEXTURE_2D, texId);
-#else
-    GLubyte clear_bytes[4] = { initial_byte, initial_byte, initial_byte, initial_byte };
-    glClearTexImage(context.render_target->masktexture[0], 0, GL_RGBA, GL_UNSIGNED_BYTE, clear_bytes);
-#endif
+    glTexSubImage2D(
+        GL_TEXTURE_2D, 0, 0, 0,
+        width, height,
+        GL_RGBA, GL_UNSIGNED_BYTE,
+        empty_data.data()
+    );
+
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous_texture));
 }
 
 void sync_viewport_flat(const GLState &state, GLContext &context) {
@@ -148,7 +174,7 @@ void sync_viewport_real(const GLState &state, GLContext &context, const float xO
     const GLfloat y = std::min<GLfloat>(ymin, ymax);
 
     glViewport(x * state.res_multiplier, y * state.res_multiplier, w * state.res_multiplier, h * state.res_multiplier);
-    glDepthRangef(0.0f, 1.0f);
+    glDepthRange(0.0, 1.0);
 }
 
 void sync_clipping(const GLState &state, GLContext &context) {
@@ -218,7 +244,7 @@ void sync_depth_data(const renderer::GxmRecordState &state) {
     glDepthMask(GL_TRUE);
 
     if (!state.depth_stencil_surface.force_load) {
-        glClearDepthf(state.depth_stencil_surface.background_depth);
+        clear_depth(state.depth_stencil_surface.background_depth);
         glClear(GL_DEPTH_BUFFER_BIT);
     }
 }
@@ -266,7 +292,7 @@ void sync_depth_stencil_data(const GxmRecordState &state) {
 
     // clear both aspects with a single call, clearing them separately keeps the
     // driver from fast clearing the packed depth stencil buffer
-    glClearDepthf(state.depth_stencil_surface.background_depth);
+    clear_depth(state.depth_stencil_surface.background_depth);
     glClearStencil(state.depth_stencil_surface.stencil);
     glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 }
@@ -499,6 +525,14 @@ void clear_previous_uniform_storage(GLContext &context) {
     context.vertex_uniform_buffer_storage_ptr.second = 0;
     context.fragment_uniform_buffer_storage_ptr.first = nullptr;
     context.fragment_uniform_buffer_storage_ptr.second = 0;
+
+    for (auto &page : context.vertex_uniform_buffer_pages)
+        page = { nullptr, 0 };
+    for (auto &page : context.fragment_uniform_buffer_pages)
+        page = { nullptr, 0 };
+
+    context.vertex_uniform_buffer_page_count = 0;
+    context.fragment_uniform_buffer_page_count = 0;
 }
 
 void sync_vertex_streams_and_attributes(GLContext &context, GxmRecordState &state, const MemState &mem) {
