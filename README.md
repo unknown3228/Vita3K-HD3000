@@ -7,5 +7,3 @@ The recorded Minecraft Vita test was playable with graphical artifacts. Some 2D 
 See BUILD.md for build guidance and TESTING.md for test procedures. This project is independent of the upstream Vita3K team and Sony Interactive Entertainment. Supply your own legally obtained content. Game files, firmware and saves are not distributed here.
 
 Upstream: https://github.com/Vita3K/Vita3K
-
-TWD Season Two reached an outdoor scene in a diagnostic run with severe geometry distortion. It is not confirmed playable.
